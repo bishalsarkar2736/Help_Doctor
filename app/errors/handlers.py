@@ -19,6 +19,7 @@ def app_exception_handler(request: Request, exc: AppException):
         "NotFoundError": status.HTTP_404_NOT_FOUND,
         "ConflictError": status.HTTP_409_CONFLICT,
         "UnauthorizedError": status.HTTP_401_UNAUTHORIZED,
+        "RefreshTokenReuseDetected": status.HTTP_401_UNAUTHORIZED,
         "ForbiddenError": status.HTTP_403_FORBIDDEN,
         "ValidationError": status.HTTP_422_UNPROCESSABLE_CONTENT,
     }

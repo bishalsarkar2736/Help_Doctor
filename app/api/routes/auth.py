@@ -25,6 +25,7 @@ from app.services.auth_service import (
     resend_verification_email,
     verify_email as verify_email_service,
     verify_email_otp,
+    consume_totp_code,
 )
 from app.schemas.auth import (
     RefreshTokenRequest,
@@ -42,7 +43,6 @@ from app.try_except.exceptions import BadRequestError, UnauthorizedError
 from app.security.mfa import (
     generate_secret,
     provisioning_uri,
-    verify_code,
     qr_data_uri,
 )
 from app.core.limiter import limiter
@@ -332,7 +332,12 @@ async def mfa_enable(
         raise BadRequestError("MFA is already enabled")
     if not current_user.mfa_secret:
         raise BadRequestError("Start MFA setup first")
-    if not verify_code(current_user.mfa_secret, body.code):
+    if not await consume_totp_code(
+        db,
+        current_user.id,
+        body.code,
+        expected_enabled=False,
+    ):
         raise BadRequestError("Invalid code")
 
     current_user.mfa_enabled = True
@@ -350,7 +355,12 @@ async def mfa_disable(
 ):
     if not current_user.mfa_enabled:
         raise BadRequestError("MFA is not enabled")
-    if not verify_code(current_user.mfa_secret, body.code):
+    if not await consume_totp_code(
+        db,
+        current_user.id,
+        body.code,
+        expected_enabled=True,
+    ):
         raise BadRequestError("Invalid code")
 
     current_user.mfa_enabled = False

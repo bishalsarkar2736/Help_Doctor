@@ -17,7 +17,15 @@ slow down, so a fast digest is the right tool and lets the lookup stay a single
 indexed equality.
 """
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+)
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -26,6 +34,14 @@ from app.db.base import Base
 
 class RefreshToken(Base):
     __tablename__ = "refresh_tokens"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["family_id", "user_id"],
+            ["refresh_token_families.id", "refresh_token_families.user_id"],
+            ondelete="CASCADE",
+            name="fk_refresh_tokens_family_owner",
+        ),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
 
@@ -33,7 +49,12 @@ class RefreshToken(Base):
     # exists only in the response that created it and in the client's storage.
     token_hash = Column(String(64), unique=True, index=True, nullable=False)
 
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
     user = relationship("User", back_populates="refresh_tokens")
 
     # One login, and every token that descended from it by rotation.
@@ -49,6 +70,12 @@ class RefreshToken(Base):
     # everything descended from the compromised login is revoked, and the user's
     # OTHER devices — separate logins, separate families — are untouched.
     family_id = Column(String(36), nullable=False, index=True)
+    family = relationship(
+        "RefreshTokenFamily",
+        back_populates="tokens",
+        foreign_keys=[family_id, user_id],
+        overlaps="refresh_tokens,user",
+    )
 
     revoked = Column(Boolean, default=False)
 

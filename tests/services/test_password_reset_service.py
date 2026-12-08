@@ -6,6 +6,7 @@ from sqlalchemy import select
 from app.core.time import UTC
 from app.models.password_reset_token import PasswordResetToken
 from app.models.refresh_token import RefreshToken
+from app.models.refresh_token_family import RefreshTokenFamily
 
 from app.security.jwt import (
     hash_password,
@@ -89,15 +90,22 @@ async def test_reset_password_success(
         + timedelta(hours=1),
     )
 
+    family_id = str(uuid4())
+    expires_at = datetime.now(UTC) + timedelta(days=30)
+    family = RefreshTokenFamily(
+        id=family_id,
+        user_id=user.id,
+        expires_at=expires_at,
+    )
     refresh = RefreshToken(
         token_hash=hash_token("refresh-token"),
-        family_id=str(uuid4()),
+        family_id=family_id,
         user_id=user.id,
-        expires_at=datetime.now(UTC)
-        + timedelta(days=30),
+        expires_at=expires_at,
+        family=family,
     )
 
-    db.add_all([reset, refresh])
+    db.add_all([reset, family, refresh])
 
     await db.flush()
 
@@ -118,6 +126,7 @@ async def test_reset_password_success(
 
     assert reset.used is True
     assert refresh.revoked is True
+    assert family.revoked_at is not None
 
 
 @pytest.mark.asyncio
@@ -234,23 +243,42 @@ async def test_reset_password_revokes_refresh_tokens(
         )
     )
 
+    expires_at = datetime.now(UTC) + timedelta(days=30)
+    family1 = RefreshTokenFamily(
+        id=str(uuid4()),
+        user_id=user.id,
+        expires_at=expires_at,
+    )
+    family2 = RefreshTokenFamily(
+        id=str(uuid4()),
+        user_id=user.id,
+        expires_at=expires_at,
+    )
+    family_without_token = RefreshTokenFamily(
+        id=str(uuid4()),
+        user_id=user.id,
+        expires_at=expires_at,
+    )
+
     refresh1 = RefreshToken(
         token_hash=hash_token("refresh1"),
-        family_id=str(uuid4()),
+        family_id=family1.id,
         user_id=user.id,
-        expires_at=datetime.now(UTC)
-        + timedelta(days=30),
+        expires_at=expires_at,
+        family=family1,
     )
 
     refresh2 = RefreshToken(
         token_hash=hash_token("refresh2"),
-        family_id=str(uuid4()),
+        family_id=family2.id,
         user_id=user.id,
-        expires_at=datetime.now(UTC)
-        + timedelta(days=30),
+        expires_at=expires_at,
+        family=family2,
     )
 
-    db.add_all([refresh1, refresh2])
+    db.add_all(
+        [family1, family2, family_without_token, refresh1, refresh2]
+    )
 
     user.hashed_password = hash_password("OldPassword123!")
 
@@ -264,3 +292,6 @@ async def test_reset_password_revokes_refresh_tokens(
 
     assert refresh1.revoked is True
     assert refresh2.revoked is True
+    assert family1.revoked_at is not None
+    assert family2.revoked_at is not None
+    assert family_without_token.revoked_at is not None

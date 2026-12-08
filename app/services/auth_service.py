@@ -6,7 +6,7 @@ from app.models.doctor import Doctor
 from app.models.clinic import Clinic, ClinicStatus
 from app.schemas.user import UserCreate, SELF_REGISTERABLE_ROLES
 from app.security.jwt import hash_password,verify_password
-from app.security.mfa import verify_code
+from app.security.mfa import matching_totp_counter
 from app.security.mfa_policy import mfa_enrollment_pending
 from app.legal.documents import LegalDocumentType
 from app.services.consent_service import record_consents, validate_versions
@@ -19,9 +19,15 @@ from app.core.metrics import login_attempts_total
 from uuid import uuid4
 
 from app.models.refresh_token import RefreshToken
+from app.models.refresh_token_family import RefreshTokenFamily
 from app.security.jwt import create_access_token
 from app.core.security import create_refresh_token
-from app.try_except.exceptions import BadRequestError,UnauthorizedError,ForbiddenError
+from app.try_except.exceptions import (
+    BadRequestError,
+    ForbiddenError,
+    RefreshTokenReuseDetected,
+    UnauthorizedError,
+)
 from app.try_except.audit import log_audit_event
 from app.models.email_verification_token import (
     EmailVerificationToken,
@@ -80,6 +86,7 @@ async def _assert_clinic_active(
 async def _issue_tokens(
     db: AsyncSession,
     user: User,
+    mfa_verified_at: datetime | None = None,
 ) -> dict:
     """
     Create JWT access token and opaque refresh token.
@@ -96,6 +103,18 @@ async def _issue_tokens(
     )
 
     refresh_token = create_refresh_token()
+    family_id = str(uuid4())
+    expires_at = datetime.now(UTC) + timedelta(
+        days=settings.REFRESH_TOKEN_EXPIRE_DAYS
+    )
+    family = RefreshTokenFamily(
+        id=family_id,
+        user_id=user.id,
+        mfa_verified_at=mfa_verified_at,
+        expires_at=expires_at,
+    )
+    db.add(family)
+    await db.flush()
 
     refresh = RefreshToken(
         # Only the digest is stored; refresh_token itself goes to the client
@@ -105,9 +124,9 @@ async def _issue_tokens(
         # A fresh login starts its own family. Signing in on a second device
         # therefore cannot be collateral damage when the first device's chain
         # is found to be compromised.
-        family_id=str(uuid4()),
-        expires_at=datetime.now(UTC)
-        + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        family_id=family_id,
+        family=family,
+        expires_at=expires_at,
     )
 
     db.add(refresh)
@@ -273,12 +292,53 @@ async def authenticate_google_user(
 
 # Authentication User
 
+async def consume_totp_code(
+    db: AsyncSession,
+    user_id: int,
+    code: str,
+    *,
+    expected_enabled: bool,
+) -> bool:
+    """Consume one TOTP counter while holding the user's row lock.
+
+    The lock is owned by the caller's transaction and remains held until that
+    transaction commits or rolls back.
+    """
+    user = await db.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        user is None
+        or user.mfa_enabled != expected_enabled
+        or not user.mfa_secret
+    ):
+        return False
+
+    counter = matching_totp_counter(user.mfa_secret, code)
+    if (
+        counter is None
+        or (
+            user.mfa_last_totp_counter is not None
+            and counter <= user.mfa_last_totp_counter
+        )
+    ):
+        return False
+
+    user.mfa_last_totp_counter = counter
+    await db.flush()
+    return True
+
+
 async def authentication_user(
     db: AsyncSession,
     email: str,
     password: str,
     mfa_code: str | None = None,
 ):
+    mfa_verified_at: datetime | None = None
     try:
         result = await db.execute(
             select(User).where(User.email == email)
@@ -314,13 +374,23 @@ async def authentication_user(
         if user.mfa_enabled:
             if not mfa_code:
                 raise UnauthorizedError("MFA_REQUIRED")
-            if not verify_code(user.mfa_secret, mfa_code):
+            if not await consume_totp_code(
+                db,
+                user.id,
+                mfa_code,
+                expected_enabled=True,
+            ):
                 raise UnauthorizedError("Invalid MFA code")
+            mfa_verified_at = datetime.now(UTC)
     except (UnauthorizedError, ForbiddenError):
         login_attempts_total.labels(result="failure").inc()
         raise
 
-    tokens = await _issue_tokens(db, user)
+    tokens = await _issue_tokens(
+        db,
+        user,
+        mfa_verified_at=mfa_verified_at,
+    )
     login_attempts_total.labels(result="success").inc()
     return tokens
 
@@ -374,9 +444,10 @@ async def _handle_possible_reuse(
         # is a session ending on schedule, not a replay.
         return
 
+    now = datetime.now(UTC)
     if (
         replayed.revoked_at is not None
-        and datetime.now(UTC) - replayed.revoked_at < REUSE_RACE_GRACE
+        and now - replayed.revoked_at < REUSE_RACE_GRACE
     ):
         logger.info(
             "refresh_token_replay_within_grace",
@@ -387,13 +458,26 @@ async def _handle_possible_reuse(
         )
         return
 
+    if replayed.expires_at <= now:
+        return
+
+    family = await db.scalar(
+        select(RefreshTokenFamily).where(
+            RefreshTokenFamily.id == replayed.family_id,
+            RefreshTokenFamily.user_id == replayed.user_id,
+        )
+    )
+    if family is not None and family.revoked_at is None:
+        family.revoked_at = now
+
     result = await db.execute(
         update(RefreshToken)
         .where(
             RefreshToken.family_id == replayed.family_id,
+            RefreshToken.user_id == replayed.user_id,
             RefreshToken.revoked.is_(False),
         )
-        .values(revoked=True, revoked_at=datetime.now(UTC))
+        .values(revoked=True, revoked_at=now)
     )
 
     logger.warning(
@@ -406,12 +490,15 @@ async def _handle_possible_reuse(
     )
 
     await db.flush()
+    raise RefreshTokenReuseDetected("Invalid or expired refresh token")
 
 
 async def refresh_tokens(
     db: AsyncSession,
     refresh_token: str,
 ):
+    now = datetime.now(UTC)
+
     # 1️⃣ Validate refresh token from DB
     result = await db.execute(
         select(RefreshToken).where(
@@ -419,8 +506,8 @@ async def refresh_tokens(
             # so this stays one indexed lookup.
             RefreshToken.token_hash == hash_token(refresh_token),
             RefreshToken.revoked.is_(False),
-            RefreshToken.expires_at > datetime.now(UTC),
-        )
+            RefreshToken.expires_at > now,
+        ).with_for_update()
     )
     db_token = result.scalar_one_or_none()
 
@@ -433,6 +520,17 @@ async def refresh_tokens(
 
         raise UnauthorizedError("Invalid or expired refresh token")
 
+    family = await db.scalar(
+        select(RefreshTokenFamily).where(
+            RefreshTokenFamily.id == db_token.family_id,
+            RefreshTokenFamily.user_id == db_token.user_id,
+            RefreshTokenFamily.revoked_at.is_(None),
+            RefreshTokenFamily.expires_at > now,
+        )
+    )
+    if family is None:
+        raise UnauthorizedError("Invalid or expired refresh token")
+
     # 2️⃣ Fetch user
     user = await db.get(User, db_token.user_id)
     if not user:
@@ -443,18 +541,22 @@ async def refresh_tokens(
 
     # 3️⃣ Revoke old refresh token (rotation)
     db_token.revoked = True
-    db_token.revoked_at = datetime.now(UTC)
+    db_token.revoked_at = now
 
     # 4️⃣ Create new refresh token (opaque)
     new_refresh_token = create_refresh_token()
+    new_expires_at = now + timedelta(
+        days=settings.REFRESH_TOKEN_EXPIRE_DAYS
+    )
+    family.expires_at = new_expires_at
 
     new_db_token = RefreshToken(
         token_hash=hash_token(new_refresh_token),
         user_id=user.id,
         # Same family: this token descends from the login that started it.
         family_id=db_token.family_id,
-        expires_at=datetime.now(UTC)
-        + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        family=family,
+        expires_at=new_expires_at,
     )
 
     db.add(new_db_token)
@@ -563,6 +665,8 @@ async def change_password(
     for token in refresh_tokens:
         token.revoked = True
 
+    await _revoke_user_families(db, user.id)
+
     # Audit log
     await log_audit_event(
         db=db,
@@ -623,6 +727,21 @@ async def forgot_password(
             "a password reset email has been sent."
         )
     }
+
+
+async def _revoke_user_families(
+    db: AsyncSession,
+    user_id: int,
+) -> None:
+    now = datetime.now(UTC)
+    await db.execute(
+        update(RefreshTokenFamily)
+        .where(
+            RefreshTokenFamily.user_id == user_id,
+            RefreshTokenFamily.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
 
 
 
@@ -707,6 +826,8 @@ async def reset_password(
 
     for refresh in refresh_tokens:
         refresh.revoked = True
+
+    await _revoke_user_families(db, user.id)
 
     #
     # Audit log

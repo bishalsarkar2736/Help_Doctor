@@ -1,4 +1,11 @@
-from sqlalchemy import String, Boolean,DateTime,Enum as SQLEnum, ForeignKey
+from sqlalchemy import (
+    BigInteger,
+    String,
+    Boolean,
+    DateTime,
+    Enum as SQLEnum,
+    ForeignKey,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 from app.security.field_encryption import EncryptedSecret
@@ -112,6 +119,10 @@ class User(Base):
     # would have truncated the ciphertext and destroyed the secret.
     mfa_secret: Mapped[str | None] = mapped_column(
         EncryptedSecret(255),
+        nullable=True,
+    )
+    mfa_last_totp_counter: Mapped[int | None] = mapped_column(
+        BigInteger,
         nullable=True,
     )
 
