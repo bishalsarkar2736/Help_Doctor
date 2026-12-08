@@ -21,6 +21,7 @@ tests/test_schema_drift.py fails if this drifts again.
 from .user import User
 from .patient import Patient
 from .refresh_token import RefreshToken
+from .refresh_token_family import RefreshTokenFamily
 from .doctor import Doctor
 from .doctor_availability import DoctorAvailability
 from .doctor_document import DoctorDocument, DoctorDocumentType

@@ -4,6 +4,7 @@ from app.config import get_settings
 from opentelemetry.instrumentation.sqlalchemy import (
     SQLAlchemyInstrumentor,
 )
+from app.try_except.exceptions import RefreshTokenReuseDetected
 
 settings = get_settings()
 
@@ -47,6 +48,13 @@ async def get_db():
         try:
             yield session
             await session.commit()   # ✅ commit here ONLY
+        except RefreshTokenReuseDetected:
+            try:
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+            raise
         except Exception:
             await session.rollback()
             raise

@@ -26,6 +26,10 @@ class UnauthorizedError(AppException):
     status_code = 401
 
 
+class RefreshTokenReuseDetected(UnauthorizedError):
+    """A revoked refresh token was replayed outside the race grace period."""
+
+
 class ForbiddenError(AppException):
     status_code = 403
 
